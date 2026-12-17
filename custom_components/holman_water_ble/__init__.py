@@ -104,7 +104,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_config=device_config,
         hass_config_dir=hass.config.path(),
         ble_device_callback=_current_ble_device,
+        load_passcodes=False,
     )
+    # File I/O must not run in the event loop.
+    await hass.async_add_executor_job(coordinator.load_passcodes)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
@@ -126,6 +129,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # self-heal reload).
     _sync_registry_model(
         hass,
+        entry,
         mac_address,
         device_config,
         stored_type,
@@ -206,6 +210,7 @@ def _register_device_in_registry(
 
 def _sync_registry_model(
     hass: HomeAssistant,
+    entry: ConfigEntry,
     mac_address: str,
     device_config: DeviceConfig,
     stored_type: int,
@@ -218,6 +223,7 @@ def _sync_registry_model(
 
     Args:
         hass: Home Assistant instance.
+        entry: Config entry owning the device.
         mac_address: MAC address of the device.
         device_config: Device configuration for the stored type.
         stored_type: Device type stored in the config entry (0 if unknown).
@@ -226,8 +232,19 @@ def _sync_registry_model(
         return
     expected_sw_version = f"Type {stored_type} ({device_config.model})"
     device_registry = dr.async_get(hass)
-    device_info = device_registry.async_get_device(
-        identifiers={(DOMAIN, mac_address)}
+    # Look the device up among this entry's devices. The previous
+    # device_registry.async_get_device(identifiers=...) is deprecated
+    # (stops working in HA 2027.8), and its replacements don't exist in
+    # the oldest HA version this integration supports.
+    device_info = next(
+        (
+            device
+            for device in dr.async_entries_for_config_entry(
+                device_registry, entry.entry_id
+            )
+            if (DOMAIN, mac_address) in device.identifiers
+        ),
+        None,
     )
     if device_info is not None and (
         device_info.model != device_config.model

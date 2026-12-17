@@ -45,6 +45,7 @@ class HolmanWaterCoordinator:
         device_config: DeviceConfig,
         hass_config_dir: str,
         ble_device_callback: Optional[Callable[[], Optional[BLEDevice]]] = None,
+        load_passcodes: bool = True,
     ) -> None:
         """Initialize the coordinator.
 
@@ -56,6 +57,9 @@ class HolmanWaterCoordinator:
                 BLEDevice for this address (from HA's Bluetooth manager).
                 BLEDevice objects go stale when the adapter/proxy that sees
                 the device changes, so we re-resolve before every connect.
+            load_passcodes: Load stored passcodes now. Home Assistant passes
+                False and calls load_passcodes() in an executor instead,
+                because file I/O must not block the event loop.
         """
         self._ble_device = ble_device
         self._ble_device_callback = ble_device_callback
@@ -87,8 +91,8 @@ class HolmanWaterCoordinator:
         for zone in range(1, device_config.total_zones + 1):
             self._watering_durations[zone] = DEFAULT_WATERING_DURATION_MINUTES
 
-        # Load passcodes from file
-        self._load_passcodes()
+        if load_passcodes:
+            self.load_passcodes()
 
     @property
     def ble_device(self) -> BLEDevice:
@@ -379,7 +383,7 @@ class HolmanWaterCoordinator:
                     return False
 
                 self._passcode_store.set(self.mac_address, passcode)
-                self._save_passcodes()
+                await self._async_save_passcodes()
                 _LOGGER.info(
                     "Device %s paired with passcode %d",
                     self.mac_address,
@@ -562,7 +566,7 @@ class HolmanWaterCoordinator:
         result = await self._operate(_unpair)
         if result:
             self._passcode_store.delete(self.mac_address)
-            self._save_passcodes()
+            await self._async_save_passcodes()
             self._available = False
             self.cancel_all_watering_timers()
             _LOGGER.info("Device %s unpaired", self.mac_address)
@@ -592,7 +596,7 @@ class HolmanWaterCoordinator:
                     return False
 
                 self._passcode_store.set(self.mac_address, passcode)
-                self._save_passcodes()
+                await self._async_save_passcodes()
                 self._available = True
                 _LOGGER.info(
                     "Device %s re-paired with passcode %d",
@@ -733,7 +737,11 @@ class HolmanWaterCoordinator:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         self._background_tasks.clear()
 
-    def _load_passcodes(self) -> None:
+    async def _async_save_passcodes(self) -> None:
+        """Save passcodes without blocking the event loop."""
+        await asyncio.get_running_loop().run_in_executor(None, self._save_passcodes)
+
+    def load_passcodes(self) -> None:
         """Load passcodes from the JSON file."""
         try:
             if os.path.exists(self._passcode_file):
