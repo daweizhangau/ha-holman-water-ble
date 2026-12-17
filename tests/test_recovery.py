@@ -76,3 +76,21 @@ async def test_hung_operation_times_out_and_releases_lock(cls, coordinator):
 
     assert not coordinator._lock.locked()
     client.disconnect.assert_awaited()
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.holman_ble.establish_connection")
+async def test_connect_failure_after_link_tears_down_connection(mock_establish):
+    """A half-open connection must be disconnected, not leaked."""
+    bleak_client = MagicMock()
+    bleak_client.is_connected = True
+    type(bleak_client).services = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError("no services"))
+    )
+    bleak_client.disconnect = AsyncMock()
+    mock_establish.return_value = bleak_client
+
+    ble = HolmanBLE(MagicMock(address=MAC))
+    assert await ble.connect() is False
+    bleak_client.disconnect.assert_awaited_once()
+    assert ble._client is None

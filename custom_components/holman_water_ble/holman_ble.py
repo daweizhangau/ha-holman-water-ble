@@ -101,11 +101,17 @@ class HolmanBLE:
             except Exception as exc:
                 _LOGGER.debug("BLE pairing failed/not needed: %s", exc)
 
+            if not self.is_connected:
+                raise ConnectionError("Disconnected during connection setup")
+
             _LOGGER.debug("Connected to %s", self._device.address)
             return True
         except Exception as exc:
-            _LOGGER.error("Failed to connect to %s: %s", self._device.address, exc)
-            self._client = None
+            _LOGGER.warning("Failed to connect to %s: %s", self._device.address, exc)
+            # Make sure a half-open connection is torn down. A leaked
+            # connection keeps the device busy (it accepts one central at a
+            # time) and makes every later connect attempt fail.
+            await self.disconnect()
             return False
 
     async def disconnect(self) -> None:
@@ -114,12 +120,13 @@ class HolmanBLE:
         Closes the BLE connection without unpairing (pairing
         persists across connections).
         """
-        if not self.is_connected:
+        client = self._client
+        if client is None:
             return
 
         try:
             async with asyncio.timeout(CONNECTION_TIMEOUT):
-                await self._client.disconnect()
+                await client.disconnect()
         except Exception as exc:
             _LOGGER.debug("Error during disconnect: %s", exc)
         finally:
