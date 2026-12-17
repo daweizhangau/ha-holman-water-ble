@@ -8,7 +8,7 @@ from typing import Any
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from .const import (
@@ -144,6 +144,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Start periodic health check polling
     coordinator.start_polling()
+
+    # Listen for advertisements: keeps the BLEDevice fresh and triggers a
+    # quick recovery when an unavailable device shows up again.
+    @callback
+    def _async_on_advertisement(
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        change: bluetooth.BluetoothChange,
+    ) -> None:
+        coordinator.handle_advertisement(service_info.device)
+
+    entry.async_on_unload(
+        bluetooth.async_register_callback(
+            hass,
+            _async_on_advertisement,
+            bluetooth.BluetoothCallbackMatcher(address=mac_address, connectable=True),
+            bluetooth.BluetoothScanningMode.PASSIVE,
+        )
+    )
 
     # Register services
     _register_services(hass)

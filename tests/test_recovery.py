@@ -105,7 +105,9 @@ async def test_poll_loop_survives_unexpected_error(cls, coordinator):
         return DeviceInfo()
 
     coordinator.read_diagnostics = flaky
-    with patch.object(coordinator, "_poll_interval_hours", 0):
+    with patch.object(coord_mod, "RECOVERY_BACKOFF_BASE_SECONDS", 0), patch.object(
+        coordinator, "_poll_interval_hours", 0
+    ):
         coordinator.start_polling()
         for _ in range(20):
             await asyncio.sleep(0)
@@ -136,6 +138,20 @@ async def test_watering_timer_forced_stop_is_sent(cls, coordinator):
 
 
 @pytest.mark.asyncio
+async def test_advertisement_triggers_recovery_when_unavailable(coordinator):
+    coordinator._available = False
+    coordinator.read_diagnostics = AsyncMock(return_value=DeviceInfo())
+    new_device = MagicMock(address=MAC)
+
+    coordinator.handle_advertisement(new_device)
+    coordinator.handle_advertisement(new_device)  # attempt in flight: ignored
+    await asyncio.sleep(0)
+
+    assert coordinator.ble_device is new_device
+    coordinator.read_diagnostics.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @patch("custom_components.holman_water_ble.holman_ble.establish_connection")
 async def test_connect_failure_after_link_tears_down_connection(mock_establish):
     """A half-open connection must be disconnected, not leaked."""
@@ -151,3 +167,51 @@ async def test_connect_failure_after_link_tears_down_connection(mock_establish):
     assert await ble.connect() is False
     bleak_client.disconnect.assert_awaited_once()
     assert ble._client is None
+
+
+@pytest.mark.asyncio
+async def test_backoff_grows_exponentially_and_caps(coordinator):
+    coordinator.read_diagnostics = AsyncMock(return_value=None)
+    delays = []
+    with patch.object(coord_mod.time, "monotonic", return_value=1000.0):
+        for _ in range(7):
+            await coordinator._run_health_check()
+            delays.append(coordinator._next_retry_at - 1000.0)
+
+    assert delays == [120, 240, 480, 960, 1800, 1800, 1800]
+    assert coordinator.available is False
+
+
+@pytest.mark.asyncio
+async def test_advertisement_respects_backoff(coordinator):
+    coordinator.read_diagnostics = AsyncMock(return_value=None)
+    coordinator._available = False
+    dev = MagicMock(address=MAC)
+
+    with patch.object(coord_mod.time, "monotonic", return_value=1000.0):
+        coordinator.handle_advertisement(dev)
+        await coordinator._recovery_task  # fails -> retry at 1120
+        coordinator.handle_advertisement(dev)  # inside backoff window
+        await asyncio.sleep(0)
+    assert coordinator.read_diagnostics.await_count == 1
+
+    with patch.object(coord_mod.time, "monotonic", return_value=1121.0):
+        coordinator.handle_advertisement(dev)
+        await coordinator._recovery_task
+    assert coordinator.read_diagnostics.await_count == 2
+    assert coordinator._consecutive_failures == 2
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
+async def test_success_resets_backoff(cls, coordinator):
+    cls.return_value = _client()
+    coordinator._available = False
+    coordinator._consecutive_failures = 4
+    coordinator._next_retry_at = 10**9
+
+    await coordinator._run_health_check()
+
+    assert coordinator.available is True
+    assert coordinator._consecutive_failures == 0
+    assert coordinator._next_retry_at == 0.0

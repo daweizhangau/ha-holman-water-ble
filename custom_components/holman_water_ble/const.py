@@ -26,6 +26,13 @@ BLE_PAIR_TIMEOUT = 10.0  # seconds, bound on BLE-level pair()
 # Upper bound for one full connect/authenticate/operate/disconnect cycle.
 # Prevents a hung GATT call from holding the coordinator lock forever.
 OPERATION_TIMEOUT = 90.0  # seconds
+# Recovery backoff while the device is unavailable. After the Nth
+# consecutive failed health check the next attempt (from the poll loop or a
+# BLE advertisement) waits BASE * 2**(N-1), capped at MAX: 2, 4, 8, 16, 30,
+# 30... minutes. Keeps recovery fast after a short dropout without making
+# repeated connection attempts through a BLE proxy when the device is gone.
+RECOVERY_BACKOFF_BASE_SECONDS = 120
+RECOVERY_BACKOFF_MAX_SECONDS = 1800
 DEFAULT_WATERING_DURATION_MINUTES = 10
 MIN_WATERING_DURATION_MINUTES = 1
 MAX_WATERING_DURATION_MINUTES = 240

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
@@ -21,6 +22,8 @@ from .const import (
     DOMAIN,
     OPERATION_TIMEOUT,
     PASSCODE_FILENAME,
+    RECOVERY_BACKOFF_BASE_SECONDS,
+    RECOVERY_BACKOFF_MAX_SECONDS,
     WATERING_COMPLETION_MARGIN_SECONDS,
 )
 from .holman_ble import HolmanBLE
@@ -56,6 +59,10 @@ class HolmanWaterCoordinator:
         """
         self._ble_device = ble_device
         self._ble_device_callback = ble_device_callback
+        # Recovery backoff state (see RECOVERY_BACKOFF_* in const.py)
+        self._consecutive_failures: int = 0
+        self._next_retry_at: float = 0.0  # time.monotonic() timestamp
+        self._recovery_task: Optional[asyncio.Task] = None
         self._device_config = device_config
         self._passcode_store = PasscodeStore()
         self._passcode_file = os.path.join(hass_config_dir, PASSCODE_FILENAME)
@@ -247,32 +254,72 @@ class HolmanWaterCoordinator:
         Connects to the device every N hours, reads diagnostics,
         and updates availability.
         """
+        interval = lambda: self._poll_interval_hours * 3600  # noqa: E731
         while not self._shutdown:
+            # While unavailable, retry on the backoff schedule (sooner than
+            # the poll interval) so we recover once the device is reachable.
+            if self._available:
+                delay = interval()
+            else:
+                delay = min(
+                    max(self._next_retry_at - time.monotonic(), 0.0), interval()
+                )
             try:
-                await asyncio.sleep(self._poll_interval_hours * 3600)
+                await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
 
             if not self.has_passcode():
                 continue
+            # An advertisement-triggered attempt may be running, or may have
+            # failed meanwhile and pushed the next retry further out.
+            if self._recovery_task is not None and not self._recovery_task.done():
+                continue
+            if not self._available and time.monotonic() + 1 < self._next_retry_at:
+                continue
 
             _LOGGER.debug("Running periodic health check for %s", self.mac_address)
             try:
-                info = await self.read_diagnostics()
+                await self._run_health_check()
             except asyncio.CancelledError:
                 return
-            except Exception:
-                # Never let one unexpected error kill the loop for good.
-                _LOGGER.exception("Health check error for %s", self.mac_address)
-                info = None
 
-            if info is None and not self._shutdown:
-                if self._available:
-                    _LOGGER.warning(
-                        "Health check failed for %s, marking unavailable",
-                        self.mac_address,
-                    )
-                self._set_available(False)
+    async def _run_health_check(self) -> None:
+        """Read diagnostics and update availability and backoff state."""
+        try:
+            info = await self.read_diagnostics()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Never let one unexpected error kill the poll loop for good.
+            _LOGGER.exception("Health check error for %s", self.mac_address)
+            info = None
+
+        if info is None and not self._shutdown:
+            self._record_health_check_failure()
+
+    def _record_health_check_failure(self) -> None:
+        """Mark unavailable and push the next retry out exponentially."""
+        self._consecutive_failures += 1
+        delay = min(
+            RECOVERY_BACKOFF_BASE_SECONDS * 2 ** (self._consecutive_failures - 1),
+            RECOVERY_BACKOFF_MAX_SECONDS,
+        )
+        self._next_retry_at = time.monotonic() + delay
+        log = _LOGGER.warning if self._available else _LOGGER.debug
+        log(
+            "Health check failed for %s (%d in a row), marking unavailable; "
+            "next retry in %ds",
+            self.mac_address,
+            self._consecutive_failures,
+            delay,
+        )
+        self._set_available(False)
+
+    def _reset_backoff(self) -> None:
+        """Clear backoff state after a successful exchange with the device."""
+        self._consecutive_failures = 0
+        self._next_retry_at = 0.0
 
     def _set_available(self, available: bool) -> None:
         """Update availability and notify entities if it changed."""
@@ -282,6 +329,32 @@ class HolmanWaterCoordinator:
             _LOGGER.info("Device %s is back online", self.mac_address)
         self._available = available
         self._notify_state_update()
+
+    def handle_advertisement(self, ble_device: BLEDevice) -> None:
+        """Handle a BLE advertisement for this device from HA's Bluetooth stack.
+
+        Keeps the BLEDevice fresh and, if the device is currently marked
+        unavailable, triggers a recovery health check right away instead of
+        waiting for the next poll.
+        """
+        self._ble_device = ble_device
+        if self._shutdown or self._available or not self.has_passcode():
+            return
+        if self._lock.locked():
+            return
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return
+        # Respect the same backoff as the poll loop: a device that keeps
+        # advertising but can't be connected to must not cause a connection
+        # attempt on every advertisement.
+        if time.monotonic() < self._next_retry_at:
+            return
+        _LOGGER.debug(
+            "Device %s advertised while unavailable, attempting recovery",
+            self.mac_address,
+        )
+        self._recovery_task = asyncio.create_task(self._run_health_check())
+        self.track_background_task(self._recovery_task)
 
     async def first_pair(self) -> bool:
         """Perform first-time pairing with the device.
@@ -339,6 +412,7 @@ class HolmanWaterCoordinator:
 
         result = await self._operate(_read)
         if result is not None:
+            self._reset_backoff()
             if not self._available:
                 _LOGGER.info("Device %s is back online", self.mac_address)
             self._available = True
