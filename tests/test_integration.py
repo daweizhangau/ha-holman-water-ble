@@ -58,6 +58,22 @@ pytestmark = [
 ]
 
 
+# BLEDevice objects seen during discovery, keyed by address. Reused so each
+# test doesn't depend on catching a fresh advertisement: right after a
+# disconnect the device can take a while to advertise again.
+_DISCOVERED: dict = {}
+
+
+async def find_ble_device(mac: str, attempts: int = 3):
+    """Return a BLEDevice for mac, from discovery cache or a fresh scan."""
+    for _ in range(attempts):
+        device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+        if device is not None:
+            _DISCOVERED[mac] = device
+            return device
+    return _DISCOVERED.get(mac)
+
+
 async def discover_device(timeout: float = 15.0) -> Optional[str]:
     """Discover a Holman Water BLE device by scanning for the service UUID.
 
@@ -79,6 +95,7 @@ async def discover_device(timeout: float = 15.0) -> Optional[str]:
 
     if device is not None:
         print(f"  Found device: {device.name} ({device.address})")
+        _DISCOVERED[device.address] = device
         return device.address
 
     # Fallback: try direct address if provided
@@ -178,7 +195,7 @@ async def ble_client():
         "Make sure the device is powered on and in range."
     )
 
-    device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+    device = await find_ble_device(mac)
     assert device is not None, f"Device {mac} not found after discovery"
 
     client = HolmanBLE(device)
@@ -254,7 +271,7 @@ class TestIntegrationPairing:
         mac = await get_device()
         assert mac is not None, "No Holman Water device found"
 
-        device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+        device = await find_ble_device(mac)
         assert device is not None
 
         client = HolmanBLE(device)
@@ -302,7 +319,7 @@ class TestIntegrationPairing:
         if passcode is None:
             pytest.skip("No stored passcode found. Run test_pair_and_watering first.")
 
-        device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+        device = await find_ble_device(mac)
         assert device is not None
 
         client = HolmanBLE(device)
@@ -354,7 +371,7 @@ class TestIntegrationCleanup:
         if passcode is None:
             pytest.skip("No stored passcode found.")
 
-        device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+        device = await find_ble_device(mac)
         assert device is not None
 
         client = HolmanBLE(device)

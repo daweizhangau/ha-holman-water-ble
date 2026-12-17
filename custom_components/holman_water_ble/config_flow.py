@@ -234,13 +234,13 @@ class HolmanWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         Returns:
             The device type id, or None if the device could not be reached.
         """
-        from bleak import BleakScanner
+        from homeassistant.components import bluetooth
 
         from .holman_ble import HolmanBLE
 
         try:
-            ble_device = await BleakScanner.find_device_by_address(
-                self._mac_address, timeout=10.0
+            ble_device = bluetooth.async_ble_device_from_address(
+                self.hass, self._mac_address, connectable=True
             )
             if ble_device is None:
                 _LOGGER.error(

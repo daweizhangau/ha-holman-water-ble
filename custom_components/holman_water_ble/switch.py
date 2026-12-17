@@ -8,6 +8,7 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -93,8 +94,11 @@ class HolmanValveSwitch(SwitchEntity):
         """
         _LOGGER.debug("Turning on valve %d", self._zone)
         result = await self._coordinator.start_watering(self._zone)
-        if result:
-            self.async_write_ha_state()
+        if not result:
+            raise HomeAssistantError(
+                f"Failed to start watering zone {self._zone}: device unreachable"
+            )
+        self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the valve off (stop watering).
@@ -106,8 +110,11 @@ class HolmanValveSwitch(SwitchEntity):
         """
         _LOGGER.debug("Turning off valve %d", self._zone)
         result = await self._coordinator.stop_watering(self._zone)
-        if result:
-            self.async_write_ha_state()
+        if not result:
+            raise HomeAssistantError(
+                f"Failed to stop watering zone {self._zone}: device unreachable"
+            )
+        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         """Refresh state from the coordinator."""

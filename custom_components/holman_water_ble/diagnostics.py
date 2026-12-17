@@ -46,8 +46,13 @@ async def async_get_config_entry_diagnostics(
 
     # Device registry info (already has obscured MAC via connections)
     dev_reg = dr.async_get(hass)
-    device = dev_reg.async_get_device(
-        identifiers={(DOMAIN, coordinator.mac_address)}
+    device = next(
+        (
+            d
+            for d in dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+            if (DOMAIN, coordinator.mac_address) in d.identifiers
+        ),
+        None,
     )
 
     device_info = coordinator.device_info

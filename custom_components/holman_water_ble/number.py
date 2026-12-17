@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
@@ -51,8 +51,21 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class HolmanWateringDuration(NumberEntity):
-    """Representation of a watering duration setting."""
+def _restored_value(
+    last: Any, minimum: float, maximum: float
+) -> Optional[float]:
+    """Return a restored number value clamped to the allowed range."""
+    if last is None or last.native_value is None:
+        return None
+    return float(min(max(last.native_value, minimum), maximum))
+
+
+class HolmanWateringDuration(RestoreNumber):
+    """Representation of a watering duration setting.
+
+    Restores its last value after a restart or reload; the duration only
+    lives in the integration (it is sent with each start command).
+    """
 
     def __init__(
         self,
@@ -76,7 +89,8 @@ class HolmanWateringDuration(NumberEntity):
         self._attr_native_max_value = MAX_WATERING_DURATION_MINUTES
         self._attr_native_step = 1.0
         self._attr_native_unit_of_measurement = UnitOfTime.MINUTES
-        self._attr_mode = NumberMode.SLIDER
+        # A 1-1439 slider can't be set precisely; use a number box.
+        self._attr_mode = NumberMode.BOX
         self._attr_icon = "mdi:timer-cog-outline"
         self._attr_native_value = float(
             coordinator.get_watering_duration(zone)
@@ -97,6 +111,18 @@ class HolmanWateringDuration(NumberEntity):
             model=self._coordinator.device_config.model,
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Restore the last duration and push it into the coordinator."""
+        await super().async_added_to_hass()
+        value = _restored_value(
+            await self.async_get_last_number_data(),
+            MIN_WATERING_DURATION_MINUTES,
+            MAX_WATERING_DURATION_MINUTES,
+        )
+        if value is not None:
+            self._coordinator.set_watering_duration(self._zone, int(value))
+            self._attr_native_value = value
+
     async def async_set_native_value(self, value: float) -> None:
         """Set the watering duration.
 
@@ -109,8 +135,8 @@ class HolmanWateringDuration(NumberEntity):
         self.async_write_ha_state()
 
 
-class HolmanPollInterval(NumberEntity):
-    """Representation of the periodic health check interval."""
+class HolmanPollInterval(RestoreNumber):
+    """Representation of the periodic health check interval (restored on restart)."""
 
     def __init__(
         self,
@@ -152,6 +178,18 @@ class HolmanPollInterval(NumberEntity):
             manufacturer=MANUFACTURER,
             model=self._coordinator.device_config.model,
         )
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last poll interval and apply it to the coordinator."""
+        await super().async_added_to_hass()
+        value = _restored_value(
+            await self.async_get_last_number_data(),
+            MIN_POLL_INTERVAL_HOURS,
+            MAX_POLL_INTERVAL_HOURS,
+        )
+        if value is not None and value != self._coordinator.poll_interval_hours:
+            self._coordinator.set_poll_interval_hours(int(value))
+            self._attr_native_value = value
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the poll interval.

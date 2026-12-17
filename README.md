@@ -11,7 +11,7 @@ Unofficial Home Assistant integration for Holman Bluetooth irrigation devices (B
 ## Features
 
 - **Valve Control**: Turn individual valves/zones on and off via switch entities
-- **Configurable Duration**: Set watering duration per zone (1–240 minutes, default 10)
+- **Configurable Duration**: Set watering duration per zone (1–1439 minutes, i.e. up to 23 h 59 min; default 10)
 - **Auto Stop**: Watering stops automatically after the configured duration. The switch returns to OFF once the device confirms the watering is complete
 - **Manual Override**: Turn a valve off at any time — the watering timer is immediately cancelled
 - **Schedule Clearing**: All schedules are automatically cleared on each connection to prevent unwanted automatic watering
@@ -76,7 +76,7 @@ The integration will automatically pair with the device by generating and storin
 - **`{device_name} Valve {N}`** — Turn watering on/off for each zone
 
 ### Number
-- **`{device_name} Valve {N} Duration`** — Set watering duration in minutes (1–240, default 10)
+- **`{device_name} Valve {N} Duration`** — Set watering duration in minutes (1–1439, default 10)
 - **`{device_name} Poll Interval`** — Set how often the integration checks the device is reachable (1–24 hours, default 4). Sensors are refreshed and device availability is updated on each check
 
 ### Button

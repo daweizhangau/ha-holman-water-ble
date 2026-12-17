@@ -22,9 +22,19 @@ PROFILE_UUID_SUFFIX = "-0000-1000-8000-00805F9B34FB"
 # Connection defaults
 CONNECTION_TIMEOUT = 20.0  # seconds
 PASSCODE_RESPONSE_TIMEOUT = 15.0  # seconds
+# Upper bound for one full connect/authenticate/operate/disconnect cycle.
+# Prevents a hung GATT call from holding the coordinator lock forever.
+OPERATION_TIMEOUT = 90.0  # seconds
+# Recovery backoff while the device is unavailable. After the Nth
+# consecutive failed health check the next attempt (from the poll loop or a
+# BLE advertisement) waits BASE * 2**(N-1), capped at MAX: 2, 4, 8, 16, 30,
+# 30... minutes. Keeps recovery fast after a short dropout without making
+# repeated connection attempts through a BLE proxy when the device is gone.
+RECOVERY_BACKOFF_BASE_SECONDS = 120
+RECOVERY_BACKOFF_MAX_SECONDS = 1800
 DEFAULT_WATERING_DURATION_MINUTES = 10
 MIN_WATERING_DURATION_MINUTES = 1
-MAX_WATERING_DURATION_MINUTES = 240
+MAX_WATERING_DURATION_MINUTES = 1439  # 23 h 59 min, the official app's limit
 
 # Watering completion margin: extra seconds added to the timer
 # to allow the device to finish its cycle before we check.

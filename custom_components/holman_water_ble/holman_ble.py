@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import Optional
+from typing import Callable, Optional
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
@@ -50,13 +50,22 @@ class HolmanBLE:
     after each operation.
     """
 
-    def __init__(self, device: BLEDevice) -> None:
+    def __init__(
+        self,
+        device: BLEDevice,
+        ble_device_callback: Optional[Callable[[], BLEDevice]] = None,
+    ) -> None:
         """Initialize the BLE client.
 
         Args:
             device: The BLE device to communicate with.
+            ble_device_callback: Optional callable returning the freshest
+                BLEDevice for this address. bleak-retry-connector calls it
+                between attempts so retries use an up-to-date device/adapter
+                path instead of a stale one.
         """
         self._device = device
+        self._ble_device_callback = ble_device_callback
         self._client: Optional[BleakClient] = None
         self._characteristics: dict[str, str] = {}  # UUID → handle
 
@@ -68,8 +77,11 @@ class HolmanBLE:
     async def connect(self, timeout: float = CONNECTION_TIMEOUT) -> bool:
         """Connect to the device and discover services.
 
-        Attempts BLE-level pairing after connecting, as the device
-        requires this before accepting GATT write commands.
+        Does NOT perform BLE-level pairing/bonding. The official app never
+        bonds; access control is the app-level passcode (C002). Through
+        ESPHome proxies a bonding attempt makes the device drop the link a
+        few seconds after connecting, after which it stops accepting
+        connections until power-cycled.
 
         Args:
             timeout: Connection timeout in seconds.
@@ -81,27 +93,29 @@ class HolmanBLE:
             return True
 
         try:
+            kwargs = {}
+            if self._ble_device_callback is not None:
+                kwargs["ble_device_callback"] = self._ble_device_callback
             self._client = await establish_connection(
                 client_class=BleakClient,
                 device=self._device,
                 name=str(self._device.address),
                 disconnected_callback=self._on_disconnect,
+                **kwargs,
             )
             await self._discover_characteristics()
 
-            # Attempt BLE-level pairing. The device may request a passkey;
-            # bleak handles the pairing dialog automatically on macOS CoreBluetooth.
-            try:
-                await self._client.pair()
-                _LOGGER.debug("BLE pairing successful")
-            except Exception as exc:
-                _LOGGER.debug("BLE pairing failed/not needed: %s", exc)
+            if not self.is_connected:
+                raise ConnectionError("Disconnected during connection setup")
 
             _LOGGER.debug("Connected to %s", self._device.address)
             return True
         except Exception as exc:
-            _LOGGER.error("Failed to connect to %s: %s", self._device.address, exc)
-            self._client = None
+            _LOGGER.warning("Failed to connect to %s: %s", self._device.address, exc)
+            # Make sure a half-open connection is torn down. A leaked
+            # connection keeps the device busy (it accepts one central at a
+            # time) and makes every later connect attempt fail.
+            await self.disconnect()
             return False
 
     async def disconnect(self) -> None:
@@ -110,11 +124,13 @@ class HolmanBLE:
         Closes the BLE connection without unpairing (pairing
         persists across connections).
         """
-        if not self.is_connected:
+        client = self._client
+        if client is None:
             return
 
         try:
-            await self._client.disconnect()
+            async with asyncio.timeout(CONNECTION_TIMEOUT):
+                await client.disconnect()
         except Exception as exc:
             _LOGGER.debug("Error during disconnect: %s", exc)
         finally:
@@ -184,9 +200,7 @@ class HolmanBLE:
 
             # Write our passcode
             _LOGGER.debug("Writing passcode %d", passcode)
-            await self._write_passcode(passcode)
-            _LOGGER.debug("Passcode written to device")
-            return True
+            return await self._write_passcode(passcode)
         except Exception as exc:
             _LOGGER.error("Failed to write passcode: %s", exc)
             return False

@@ -101,6 +101,22 @@ class TestBuildWatering:
         assert result[1] == 0x03  # Zone 3 (0-based)
         assert result[3] == 30
 
+    @pytest.mark.parametrize(
+        ("duration", "hour", "minute"),
+        [(59, 0, 59), (60, 1, 0), (61, 1, 1), (90, 1, 30), (1439, 23, 59)],
+    )
+    def test_build_watering_start_splits_hours(self, duration, hour, minute):
+        """Durations of an hour or more use the hour byte (minute must be < 60)."""
+        result = build_watering_start(zone=1, duration_minutes=duration)
+
+        assert result[2] == hour
+        assert result[3] == minute
+
+    def test_build_watering_start_clamps_out_of_range(self):
+        """Out-of-range durations are clamped to 1..1439 minutes."""
+        assert build_watering_start(zone=1, duration_minutes=5000)[2:4] == bytes([23, 59])
+        assert build_watering_start(zone=1, duration_minutes=0)[2:4] == bytes([0, 1])
+
     def test_build_watering_stop(self):
         """Test building a watering stop packet."""
         result = build_watering_stop(zone=1)

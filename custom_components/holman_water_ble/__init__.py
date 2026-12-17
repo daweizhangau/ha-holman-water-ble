@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from .const import (
     DEFAULT_DEVICE_NAME,
@@ -76,27 +78,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             is_ac_device=False,
         )
 
-    # Create a BLEDevice-like object from the MAC address
-    # We need to resolve the BLE device at runtime
-    from bleak import BleakScanner
-
-    ble_device = await BleakScanner.find_device_by_address(
-        mac_address, timeout=10.0
+    # Resolve the device through HA's Bluetooth manager (works with local
+    # adapters and ESPHome/Shelly proxies, and doesn't start a competing
+    # scanner like BleakScanner would).
+    ble_device = bluetooth.async_ble_device_from_address(
+        hass, mac_address, connectable=True
     )
 
     if ble_device is None:
-        _LOGGER.error(
-            "Could not find BLE device %s. "
-            "Make sure it is powered on and in range.",
-            mac_address,
+        # Raising ConfigEntryNotReady makes HA retry setup with backoff.
+        # Returning False (as before) left the entry permanently failed
+        # until a manual reload, e.g. after a reboot with the device asleep.
+        raise ConfigEntryNotReady(
+            f"Could not find BLE device {mac_address}; "
+            "make sure it is powered on and in range"
         )
-        return False
+
+    def _current_ble_device():
+        return bluetooth.async_ble_device_from_address(
+            hass, mac_address, connectable=True
+        )
 
     coordinator = HolmanWaterCoordinator(
         ble_device=ble_device,
         device_config=device_config,
         hass_config_dir=hass.config.path(),
+        ble_device_callback=_current_ble_device,
+        load_passcodes=False,
     )
+    # File I/O must not run in the event loop.
+    await hass.async_add_executor_job(coordinator.load_passcodes)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
@@ -118,6 +129,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # self-heal reload).
     _sync_registry_model(
         hass,
+        entry,
         mac_address,
         device_config,
         stored_type,
@@ -136,6 +148,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Start periodic health check polling
     coordinator.start_polling()
+
+    # Listen for advertisements: keeps the BLEDevice fresh and triggers a
+    # quick recovery when an unavailable device shows up again.
+    @callback
+    def _async_on_advertisement(
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        change: bluetooth.BluetoothChange,
+    ) -> None:
+        coordinator.handle_advertisement(service_info.device)
+
+    entry.async_on_unload(
+        bluetooth.async_register_callback(
+            hass,
+            _async_on_advertisement,
+            bluetooth.BluetoothCallbackMatcher(address=mac_address, connectable=True),
+            bluetooth.BluetoothScanningMode.PASSIVE,
+        )
+    )
 
     # Register services
     _register_services(hass)
@@ -180,6 +210,7 @@ def _register_device_in_registry(
 
 def _sync_registry_model(
     hass: HomeAssistant,
+    entry: ConfigEntry,
     mac_address: str,
     device_config: DeviceConfig,
     stored_type: int,
@@ -192,6 +223,7 @@ def _sync_registry_model(
 
     Args:
         hass: Home Assistant instance.
+        entry: Config entry owning the device.
         mac_address: MAC address of the device.
         device_config: Device configuration for the stored type.
         stored_type: Device type stored in the config entry (0 if unknown).
@@ -200,8 +232,19 @@ def _sync_registry_model(
         return
     expected_sw_version = f"Type {stored_type} ({device_config.model})"
     device_registry = dr.async_get(hass)
-    device_info = device_registry.async_get_device(
-        identifiers={(DOMAIN, mac_address)}
+    # Look the device up among this entry's devices. The previous
+    # device_registry.async_get_device(identifiers=...) is deprecated
+    # (stops working in HA 2027.8), and its replacements don't exist in
+    # the oldest HA version this integration supports.
+    device_info = next(
+        (
+            device
+            for device in dr.async_entries_for_config_entry(
+                device_registry, entry.entry_id
+            )
+            if (DOMAIN, mac_address) in device.identifiers
+        ),
+        None,
     )
     if device_info is not None and (
         device_info.model != device_config.model
@@ -297,14 +340,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     coordinator: HolmanWaterCoordinator = hass.data[DOMAIN].get(entry.entry_id)
     if coordinator:
-        # Set shutdown flag so no new operations start
-        coordinator._shutdown = True
-        # Cancel all background tasks (initial diagnostics, etc.)
-        await coordinator._cancel_all_background_tasks()
-        # Stop periodic polling
-        await coordinator.stop_polling()
-        # Cancel watering timers (will detect shutdown)
-        coordinator.cancel_all_watering_timers()
+        # Stop new operations, background tasks, polling and watering timers
+        await coordinator.async_shutdown()
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:

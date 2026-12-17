@@ -10,7 +10,8 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 from bleak.backends.device import BLEDevice
@@ -19,7 +20,10 @@ from .const import (
     DEFAULT_POLL_INTERVAL_HOURS,
     DEFAULT_WATERING_DURATION_MINUTES,
     DOMAIN,
+    OPERATION_TIMEOUT,
     PASSCODE_FILENAME,
+    RECOVERY_BACKOFF_BASE_SECONDS,
+    RECOVERY_BACKOFF_MAX_SECONDS,
     WATERING_COMPLETION_MARGIN_SECONDS,
 )
 from .holman_ble import HolmanBLE
@@ -40,6 +44,8 @@ class HolmanWaterCoordinator:
         ble_device: BLEDevice,
         device_config: DeviceConfig,
         hass_config_dir: str,
+        ble_device_callback: Optional[Callable[[], Optional[BLEDevice]]] = None,
+        load_passcodes: bool = True,
     ) -> None:
         """Initialize the coordinator.
 
@@ -47,8 +53,20 @@ class HolmanWaterCoordinator:
             ble_device: The BLE device to manage.
             device_config: Device configuration (model, zones, etc.).
             hass_config_dir: Path to the HA config directory for passcode storage.
+            ble_device_callback: Optional callable returning the freshest
+                BLEDevice for this address (from HA's Bluetooth manager).
+                BLEDevice objects go stale when the adapter/proxy that sees
+                the device changes, so we re-resolve before every connect.
+            load_passcodes: Load stored passcodes now. Home Assistant passes
+                False and calls load_passcodes() in an executor instead,
+                because file I/O must not block the event loop.
         """
         self._ble_device = ble_device
+        self._ble_device_callback = ble_device_callback
+        # Recovery backoff state (see RECOVERY_BACKOFF_* in const.py)
+        self._consecutive_failures: int = 0
+        self._next_retry_at: float = 0.0  # time.monotonic() timestamp
+        self._recovery_task: Optional[asyncio.Task] = None
         self._device_config = device_config
         self._passcode_store = PasscodeStore()
         self._passcode_file = os.path.join(hass_config_dir, PASSCODE_FILENAME)
@@ -73,8 +91,8 @@ class HolmanWaterCoordinator:
         for zone in range(1, device_config.total_zones + 1):
             self._watering_durations[zone] = DEFAULT_WATERING_DURATION_MINUTES
 
-        # Load passcodes from file
-        self._load_passcodes()
+        if load_passcodes:
+            self.load_passcodes()
 
     @property
     def ble_device(self) -> BLEDevice:
@@ -192,7 +210,9 @@ class HolmanWaterCoordinator:
 
     def start_polling(self) -> None:
         """Start the periodic health check poll loop."""
-        if self._poll_task is not None:
+        if self._shutdown:
+            return
+        if self._poll_task is not None and not self._poll_task.done():
             return
         self._poll_task = asyncio.create_task(self._poll_loop())
         _LOGGER.debug(
@@ -201,9 +221,20 @@ class HolmanWaterCoordinator:
             self._poll_interval_hours,
         )
 
-    async def stop_polling(self) -> None:
-        """Stop the periodic health check poll loop."""
+    async def async_shutdown(self) -> None:
+        """Stop all activity. Called when the config entry is unloaded."""
         self._shutdown = True
+        await self._cancel_all_background_tasks()
+        await self.stop_polling()
+        self.cancel_all_watering_timers()
+
+    async def stop_polling(self) -> None:
+        """Stop the periodic health check poll loop.
+
+        Note: this must NOT set the shutdown flag. It is also used when the
+        poll interval changes; setting shutdown here previously made every
+        later operation a no-op until Home Assistant was restarted.
+        """
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -217,12 +248,9 @@ class HolmanWaterCoordinator:
         """Restart the poll loop with the current interval."""
         was_running = self._poll_task is not None and not self._poll_task.done()
         if was_running:
-            asyncio.create_task(self._stop_and_start_polling())
-
-    async def _stop_and_start_polling(self) -> None:
-        """Stop and restart the poll loop."""
-        await self.stop_polling()
-        self.start_polling()
+            self._poll_task.cancel()
+            self._poll_task = None
+            self.start_polling()
 
     async def _poll_loop(self) -> None:
         """Periodic health check loop.
@@ -230,30 +258,107 @@ class HolmanWaterCoordinator:
         Connects to the device every N hours, reads diagnostics,
         and updates availability.
         """
+        interval = lambda: self._poll_interval_hours * 3600  # noqa: E731
+        while not self._shutdown:
+            # While unavailable, retry on the backoff schedule (sooner than
+            # the poll interval) so we recover once the device is reachable.
+            if self._available:
+                delay = interval()
+            else:
+                delay = min(
+                    max(self._next_retry_at - time.monotonic(), 0.0), interval()
+                )
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+
+            if not self.has_passcode():
+                continue
+            # An advertisement-triggered attempt may be running, or may have
+            # failed meanwhile and pushed the next retry further out.
+            if self._recovery_task is not None and not self._recovery_task.done():
+                continue
+            if not self._available and time.monotonic() + 1 < self._next_retry_at:
+                continue
+
+            _LOGGER.debug("Running periodic health check for %s", self.mac_address)
+            try:
+                await self._run_health_check()
+            except asyncio.CancelledError:
+                return
+
+    async def _run_health_check(self) -> None:
+        """Read diagnostics and update availability and backoff state."""
         try:
-            while True:
-                await asyncio.sleep(self._poll_interval_hours * 3600)
-                _LOGGER.debug("Running periodic health check for %s", self.mac_address)
-                info = await self.read_diagnostics()
-                if info is None:
-                    _LOGGER.warning(
-                        "Health check failed for %s, marking unavailable",
-                        self.mac_address,
-                    )
-                    self._available = False
-                else:
-                    if not self._available:
-                        _LOGGER.info(
-                            "Device %s is back online",
-                            self.mac_address,
-                        )
-                    self._available = True
-                    self._device_info = info
-                self._notify_state_update()
+            info = await self.read_diagnostics()
         except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            _LOGGER.error("Poll loop error for %s: %s", self.mac_address, exc)
+            raise
+        except Exception:
+            # Never let one unexpected error kill the poll loop for good.
+            _LOGGER.exception("Health check error for %s", self.mac_address)
+            info = None
+
+        if info is None and not self._shutdown:
+            self._record_health_check_failure()
+
+    def _record_health_check_failure(self) -> None:
+        """Mark unavailable and push the next retry out exponentially."""
+        self._consecutive_failures += 1
+        delay = min(
+            RECOVERY_BACKOFF_BASE_SECONDS * 2 ** (self._consecutive_failures - 1),
+            RECOVERY_BACKOFF_MAX_SECONDS,
+        )
+        self._next_retry_at = time.monotonic() + delay
+        log = _LOGGER.warning if self._available else _LOGGER.debug
+        log(
+            "Health check failed for %s (%d in a row), marking unavailable; "
+            "next retry in %ds",
+            self.mac_address,
+            self._consecutive_failures,
+            delay,
+        )
+        self._set_available(False)
+
+    def _reset_backoff(self) -> None:
+        """Clear backoff state after a successful exchange with the device."""
+        self._consecutive_failures = 0
+        self._next_retry_at = 0.0
+
+    def _set_available(self, available: bool) -> None:
+        """Update availability and notify entities if it changed."""
+        if available == self._available:
+            return
+        if available:
+            _LOGGER.info("Device %s is back online", self.mac_address)
+        self._available = available
+        self._notify_state_update()
+
+    def handle_advertisement(self, ble_device: BLEDevice) -> None:
+        """Handle a BLE advertisement for this device from HA's Bluetooth stack.
+
+        Keeps the BLEDevice fresh and, if the device is currently marked
+        unavailable, triggers a recovery health check right away instead of
+        waiting for the next poll.
+        """
+        self._ble_device = ble_device
+        if self._shutdown or self._available or not self.has_passcode():
+            return
+        if self._lock.locked():
+            return
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return
+        # Respect the same backoff as the poll loop: a device that keeps
+        # advertising but can't be connected to must not cause a connection
+        # attempt on every advertisement.
+        if time.monotonic() < self._next_retry_at:
+            return
+        _LOGGER.debug(
+            "Device %s advertised while unavailable, attempting recovery",
+            self.mac_address,
+        )
+        self._recovery_task = asyncio.create_task(self._run_health_check())
+        self.track_background_task(self._recovery_task)
 
     async def first_pair(self) -> bool:
         """Perform first-time pairing with the device.
@@ -271,12 +376,14 @@ class HolmanWaterCoordinator:
 
             try:
                 passcode = HolmanBLE.generate_passcode()
-                if not await client.pair(passcode):
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    paired = await client.pair(passcode)
+                if not paired:
                     _LOGGER.error("Failed to write passcode during pairing")
                     return False
 
                 self._passcode_store.set(self.mac_address, passcode)
-                self._save_passcodes()
+                await self._async_save_passcodes()
                 _LOGGER.info(
                     "Device %s paired with passcode %d",
                     self.mac_address,
@@ -284,6 +391,9 @@ class HolmanWaterCoordinator:
                 )
                 self._notify_state_update()
                 return True
+            except TimeoutError:
+                _LOGGER.warning("Timed out pairing with %s", self.mac_address)
+                return False
             finally:
                 await client.disconnect()
 
@@ -306,6 +416,10 @@ class HolmanWaterCoordinator:
 
         result = await self._operate(_read)
         if result is not None:
+            self._reset_backoff()
+            if not self._available:
+                _LOGGER.info("Device %s is back online", self.mac_address)
+            self._available = True
             self._notify_state_update()
         return result
 
@@ -331,7 +445,7 @@ class HolmanWaterCoordinator:
 
         result = await self._operate(_start, skip_housekeeping=True)
         if result:
-            self._watering_end_times[zone] = datetime.now() + timedelta(
+            self._watering_end_times[zone] = datetime.now(timezone.utc) + timedelta(
                 minutes=duration, seconds=WATERING_COMPLETION_MARGIN_SECONDS
             )
             self._watering_timers[zone] = asyncio.create_task(
@@ -383,8 +497,20 @@ class HolmanWaterCoordinator:
             if self._shutdown:
                 return
 
+            # Deregister ourselves before talking to the device: stop_watering()
+            # below cancels whatever timer is registered for this zone, which
+            # used to be *this* task, so the forced stop was never sent.
+            if self._watering_timers.get(zone) is asyncio.current_task():
+                self._watering_timers.pop(zone, None)
+
             # Verify the device has stopped watering
             info = await self.read_diagnostics()
+
+            # A new watering run may have been started for this zone while we
+            # were talking to the device; leave that one alone.
+            if zone in self._watering_timers:
+                return
+
             if info is not None:
                 if info.is_watering:
                     _LOGGER.debug(
@@ -399,12 +525,13 @@ class HolmanWaterCoordinator:
                     "Could not verify watering status for zone %d", zone
                 )
 
-            self._watering_timers.pop(zone, None)
-            self._watering_end_times.pop(zone, None)
+            if zone not in self._watering_timers:
+                self._watering_end_times.pop(zone, None)
             self._notify_state_update()
         except asyncio.CancelledError:
-            self._watering_timers.pop(zone, None)
-            self._watering_end_times.pop(zone, None)
+            if self._watering_timers.get(zone) is asyncio.current_task():
+                self._watering_timers.pop(zone, None)
+                self._watering_end_times.pop(zone, None)
             raise
 
     def _cancel_watering_timer(self, zone: int) -> None:
@@ -439,7 +566,7 @@ class HolmanWaterCoordinator:
         result = await self._operate(_unpair)
         if result:
             self._passcode_store.delete(self.mac_address)
-            self._save_passcodes()
+            await self._async_save_passcodes()
             self._available = False
             self.cancel_all_watering_timers()
             _LOGGER.info("Device %s unpaired", self.mac_address)
@@ -462,12 +589,14 @@ class HolmanWaterCoordinator:
 
             try:
                 passcode = HolmanBLE.generate_passcode()
-                if not await client.pair(passcode):
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    paired = await client.pair(passcode)
+                if not paired:
                     _LOGGER.error("Failed to write passcode during re-pairing")
                     return False
 
                 self._passcode_store.set(self.mac_address, passcode)
-                self._save_passcodes()
+                await self._async_save_passcodes()
                 self._available = True
                 _LOGGER.info(
                     "Device %s re-paired with passcode %d",
@@ -476,12 +605,16 @@ class HolmanWaterCoordinator:
                 )
 
                 # Refresh diagnostics
-                info = await client.read_device_info()
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    info = await client.read_device_info()
                 if info is not None:
                     self._device_info = info
 
                 self._notify_state_update()
                 return True
+            except TimeoutError:
+                _LOGGER.warning("Timed out re-pairing with %s", self.mac_address)
+                return self.has_passcode()
             finally:
                 await client.disconnect()
 
@@ -502,33 +635,55 @@ class HolmanWaterCoordinator:
                 return None
 
             try:
-                # Authenticate if we have a passcode
-                if self.has_passcode():
-                    passcode = self._passcode_store.get(self.mac_address)
-                    if passcode is not None:
-                        if not await client.authenticate(passcode):
-                            _LOGGER.error(
-                                "Authentication failed for %s",
-                                self.mac_address,
-                            )
-                            return None
-
-                # Clear schedules and set time (best-effort, skip for watering)
-                if not skip_housekeeping:
-                    try:
-                        await client.clear_schedules(self._device_config.total_zones)
-                    except Exception:
-                        _LOGGER.debug("Failed to clear schedules (non-fatal)")
-
-                    try:
-                        await client.set_current_time()
-                    except Exception:
-                        _LOGGER.debug("Failed to set time (non-fatal)")
-
-                # Execute the actual operation
-                return await operation(client)
+                # Bound the whole cycle: a GATT call that never returns would
+                # otherwise hold the lock forever and block every later
+                # operation (including the health check that should recover).
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    return await self._authenticated_operation(
+                        client, operation, skip_housekeeping
+                    )
+            except TimeoutError:
+                _LOGGER.warning(
+                    "Operation on %s timed out after %ss",
+                    self.mac_address,
+                    OPERATION_TIMEOUT,
+                )
+                return None
+            except Exception:
+                _LOGGER.exception("Operation on %s failed", self.mac_address)
+                return None
             finally:
                 await client.disconnect()
+
+    async def _authenticated_operation(
+        self, client: HolmanBLE, operation: Callable, skip_housekeeping: bool
+    ) -> Any:
+        """Authenticate, run housekeeping, then run the operation."""
+        # Authenticate if we have a passcode
+        if self.has_passcode():
+            passcode = self._passcode_store.get(self.mac_address)
+            if passcode is not None:
+                if not await client.authenticate(passcode):
+                    _LOGGER.error(
+                        "Authentication failed for %s",
+                        self.mac_address,
+                    )
+                    return None
+
+        # Clear schedules and set time (best-effort, skip for watering)
+        if not skip_housekeeping:
+            try:
+                await client.clear_schedules(self._device_config.total_zones)
+            except Exception:
+                _LOGGER.debug("Failed to clear schedules (non-fatal)")
+
+            try:
+                await client.set_current_time()
+            except Exception:
+                _LOGGER.debug("Failed to set time (non-fatal)")
+
+        # Execute the actual operation
+        return await operation(client)
 
     async def _create_client(self) -> Optional[HolmanBLE]:
         """Create and connect a BLE client.
@@ -540,11 +695,34 @@ class HolmanWaterCoordinator:
             _LOGGER.debug("Shutdown in progress, not connecting to %s", self.mac_address)
             return None
 
-        client = HolmanBLE(self._ble_device)
+        # Re-resolve the BLEDevice: the cached one may point at an adapter or
+        # proxy that no longer sees the device.
+        fresh = self._resolve_ble_device()
+        if fresh is not None:
+            self._ble_device = fresh
+
+        client = HolmanBLE(self._ble_device, ble_device_callback=self._ble_device_for_retry)
         if not await client.connect():
-            _LOGGER.error("Failed to connect to %s", self.mac_address)
+            _LOGGER.warning("Failed to connect to %s", self.mac_address)
             return None
         return client
+
+    def _resolve_ble_device(self) -> Optional[BLEDevice]:
+        """Return the freshest BLEDevice from the callback, if any."""
+        if self._ble_device_callback is None:
+            return None
+        try:
+            return self._ble_device_callback()
+        except Exception as exc:
+            _LOGGER.debug("BLE device lookup failed for %s: %s", self.mac_address, exc)
+            return None
+
+    def _ble_device_for_retry(self) -> BLEDevice:
+        """Callback for bleak-retry-connector between connection attempts."""
+        fresh = self._resolve_ble_device()
+        if fresh is not None:
+            self._ble_device = fresh
+        return self._ble_device
 
     def track_background_task(self, task: asyncio.Task) -> None:
         """Track a background task for cancellation on shutdown."""
@@ -559,7 +737,11 @@ class HolmanWaterCoordinator:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         self._background_tasks.clear()
 
-    def _load_passcodes(self) -> None:
+    async def _async_save_passcodes(self) -> None:
+        """Save passcodes without blocking the event loop."""
+        await asyncio.get_running_loop().run_in_executor(None, self._save_passcodes)
+
+    def load_passcodes(self) -> None:
         """Load passcodes from the JSON file."""
         try:
             if os.path.exists(self._passcode_file):
