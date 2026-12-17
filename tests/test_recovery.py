@@ -79,6 +79,24 @@ async def test_hung_operation_times_out_and_releases_lock(cls, coordinator):
 
 
 @pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
+async def test_watering_timer_forced_stop_is_sent(cls, coordinator):
+    """The timer used to cancel itself before sending the forced stop."""
+    client = _client(
+        read_device_info=AsyncMock(return_value=DeviceInfo(is_watering=True))
+    )
+    cls.return_value = client
+
+    with patch.object(coord_mod, "WATERING_COMPLETION_MARGIN_SECONDS", 0):
+        task = asyncio.create_task(coordinator._watering_timer(1, 0))
+        coordinator._watering_timers[1] = task
+        await task
+
+    client.stop_watering.assert_awaited_once_with(1)
+    assert coordinator.is_watering(1) is False
+
+
+@pytest.mark.asyncio
 @patch("custom_components.holman_water_ble.holman_ble.establish_connection")
 async def test_connect_failure_after_link_tears_down_connection(mock_establish):
     """A half-open connection must be disconnected, not leaked."""

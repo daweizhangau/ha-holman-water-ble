@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 from bleak.backends.device import BLEDevice
@@ -347,7 +347,7 @@ class HolmanWaterCoordinator:
 
         result = await self._operate(_start, skip_housekeeping=True)
         if result:
-            self._watering_end_times[zone] = datetime.now() + timedelta(
+            self._watering_end_times[zone] = datetime.now(timezone.utc) + timedelta(
                 minutes=duration, seconds=WATERING_COMPLETION_MARGIN_SECONDS
             )
             self._watering_timers[zone] = asyncio.create_task(
@@ -399,8 +399,20 @@ class HolmanWaterCoordinator:
             if self._shutdown:
                 return
 
+            # Deregister ourselves before talking to the device: stop_watering()
+            # below cancels whatever timer is registered for this zone, which
+            # used to be *this* task, so the forced stop was never sent.
+            if self._watering_timers.get(zone) is asyncio.current_task():
+                self._watering_timers.pop(zone, None)
+
             # Verify the device has stopped watering
             info = await self.read_diagnostics()
+
+            # A new watering run may have been started for this zone while we
+            # were talking to the device; leave that one alone.
+            if zone in self._watering_timers:
+                return
+
             if info is not None:
                 if info.is_watering:
                     _LOGGER.debug(
@@ -415,12 +427,13 @@ class HolmanWaterCoordinator:
                     "Could not verify watering status for zone %d", zone
                 )
 
-            self._watering_timers.pop(zone, None)
-            self._watering_end_times.pop(zone, None)
+            if zone not in self._watering_timers:
+                self._watering_end_times.pop(zone, None)
             self._notify_state_update()
         except asyncio.CancelledError:
-            self._watering_timers.pop(zone, None)
-            self._watering_end_times.pop(zone, None)
+            if self._watering_timers.get(zone) is asyncio.current_task():
+                self._watering_timers.pop(zone, None)
+                self._watering_end_times.pop(zone, None)
             raise
 
     def _cancel_watering_timer(self, zone: int) -> None:
