@@ -8,7 +8,7 @@
   "integration_type": "device",
   "iot_class": "local_push",
   "requirements": ["bleak-retry-connector>=3.0.0"],
-  "version": "1.0.0",
+  "version": "1.0.2",
   "bluetooth": [
     {
       "service_uuid": "c521f000-0d70-4d4f-8e43-40d84c50ab38"
