@@ -80,6 +80,45 @@ async def test_hung_operation_times_out_and_releases_lock(cls, coordinator):
 
 @pytest.mark.asyncio
 @patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
+async def test_successful_read_restores_availability(cls, coordinator):
+    cls.return_value = _client()
+    coordinator._available = False
+    assert coordinator.available is False
+
+    await coordinator.read_diagnostics()
+
+    assert coordinator.available is True
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
+async def test_poll_loop_survives_unexpected_error(cls, coordinator):
+    """An unexpected exception used to end the poll loop for good."""
+    cls.return_value = _client()
+    calls = 0
+
+    async def flaky():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        return DeviceInfo()
+
+    coordinator.read_diagnostics = flaky
+    with patch.object(coordinator, "_poll_interval_hours", 0):
+        coordinator.start_polling()
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if calls >= 2:
+                break
+
+    assert calls >= 2
+    assert not coordinator._poll_task.done()
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
 async def test_watering_timer_forced_stop_is_sent(cls, coordinator):
     """The timer used to cancel itself before sending the forced stop."""
     client = _client(

@@ -64,8 +64,9 @@ class HolmanReadDiagnosticsButton(ButtonEntity):
 
     @property
     def available(self) -> bool:
-        """Only available when device is paired and reachable."""
-        return self._coordinator.available
+        """Available whenever paired, so it can be used to force a recovery
+        check while the device is marked unreachable."""
+        return self._coordinator.paired
 
     @property
     def device_info(self) -> DeviceInfo:

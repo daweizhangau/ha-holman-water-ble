@@ -247,30 +247,41 @@ class HolmanWaterCoordinator:
         Connects to the device every N hours, reads diagnostics,
         and updates availability.
         """
-        try:
-            while True:
+        while not self._shutdown:
+            try:
                 await asyncio.sleep(self._poll_interval_hours * 3600)
-                _LOGGER.debug("Running periodic health check for %s", self.mac_address)
+            except asyncio.CancelledError:
+                return
+
+            if not self.has_passcode():
+                continue
+
+            _LOGGER.debug("Running periodic health check for %s", self.mac_address)
+            try:
                 info = await self.read_diagnostics()
-                if info is None:
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                # Never let one unexpected error kill the loop for good.
+                _LOGGER.exception("Health check error for %s", self.mac_address)
+                info = None
+
+            if info is None and not self._shutdown:
+                if self._available:
                     _LOGGER.warning(
                         "Health check failed for %s, marking unavailable",
                         self.mac_address,
                     )
-                    self._available = False
-                else:
-                    if not self._available:
-                        _LOGGER.info(
-                            "Device %s is back online",
-                            self.mac_address,
-                        )
-                    self._available = True
-                    self._device_info = info
-                self._notify_state_update()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            _LOGGER.error("Poll loop error for %s: %s", self.mac_address, exc)
+                self._set_available(False)
+
+    def _set_available(self, available: bool) -> None:
+        """Update availability and notify entities if it changed."""
+        if available == self._available:
+            return
+        if available:
+            _LOGGER.info("Device %s is back online", self.mac_address)
+        self._available = available
+        self._notify_state_update()
 
     async def first_pair(self) -> bool:
         """Perform first-time pairing with the device.
@@ -328,6 +339,9 @@ class HolmanWaterCoordinator:
 
         result = await self._operate(_read)
         if result is not None:
+            if not self._available:
+                _LOGGER.info("Device %s is back online", self.mac_address)
+            self._available = True
             self._notify_state_update()
         return result
 
