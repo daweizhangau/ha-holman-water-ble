@@ -89,7 +89,8 @@ class HolmanWateringDuration(RestoreNumber):
         self._attr_native_max_value = MAX_WATERING_DURATION_MINUTES
         self._attr_native_step = 1.0
         self._attr_native_unit_of_measurement = UnitOfTime.MINUTES
-        self._attr_mode = NumberMode.SLIDER
+        # A 1-1439 slider can't be set precisely; use a number box.
+        self._attr_mode = NumberMode.BOX
         self._attr_icon = "mdi:timer-cog-outline"
         self._attr_native_value = float(
             coordinator.get_watering_duration(zone)

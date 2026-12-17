@@ -31,8 +31,10 @@ from .const import (
     DI_VOLTAGE_AC,
     DI_VOLTAGE_DC,
     DI_VOLTAGE_VALVE,
-    PROFILE_PACKET_SIZE,
+    MAX_WATERING_DURATION_MINUTES,
+    MIN_WATERING_DURATION_MINUTES,
     PROFILE_MODE_DISABLED,
+    PROFILE_PACKET_SIZE,
     SCAN_BITFIELD_OFFSET,
     SCAN_DEVICE_TYPE_OFFSET,
     SCAN_FIRMWARE_VERSION_OFFSET,
@@ -43,9 +45,9 @@ from .const import (
     SCAN_POWER_AC_OFFSET,
     SCAN_POWER_DC_OFFSET,
     TIME_PACKET_SIZE,
-    WATERING_PACKET_SIZE,
     WATERING_FLAG_CYCLE,
     WATERING_FLAG_START,
+    WATERING_PACKET_SIZE,
 )
 from .models import DeviceInfo, ScanInfo
 
@@ -100,16 +102,25 @@ def build_watering_start(zone: int, duration_minutes: int) -> bytes:
 
     Args:
         zone: 1-based zone number.
-        duration_minutes: Manual watering duration in minutes.
+        duration_minutes: Manual watering duration in minutes (1-1439).
 
     Returns:
         10-byte payload for the WATERING characteristic.
+
+    The duration is sent as separate hour (0-23) and minute (0-59) bytes,
+    as the official app does. The device ignores a start whose minute byte
+    is 60 or more, so the total must be split rather than sent as minutes.
     """
+    duration_minutes = max(
+        MIN_WATERING_DURATION_MINUTES,
+        min(int(duration_minutes), MAX_WATERING_DURATION_MINUTES),
+    )
+    hours, minutes = divmod(duration_minutes, 60)
     packet = bytearray(WATERING_PACKET_SIZE)
     packet[0] = WATERING_FLAG_START  # bit 0 = start
     packet[1] = zone - 1  # 0-based zone index
-    packet[2] = 0  # manual hour (0 = use default)
-    packet[3] = duration_minutes & 0xFF  # manual minute
+    packet[2] = hours  # manual hour (0-23)
+    packet[3] = minutes  # manual minute (0-59)
     # Bytes 4-9: cycle run/delay time = 0 for manual watering
     return bytes(packet)
 

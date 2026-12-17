@@ -34,7 +34,7 @@ RECOVERY_BACKOFF_BASE_SECONDS = 120
 RECOVERY_BACKOFF_MAX_SECONDS = 1800
 DEFAULT_WATERING_DURATION_MINUTES = 10
 MIN_WATERING_DURATION_MINUTES = 1
-MAX_WATERING_DURATION_MINUTES = 240
+MAX_WATERING_DURATION_MINUTES = 1439  # 23 h 59 min, the official app's limit
 
 # Watering completion margin: extra seconds added to the timer
 # to allow the device to finish its cycle before we check.

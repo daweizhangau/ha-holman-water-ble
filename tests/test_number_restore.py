@@ -67,7 +67,7 @@ async def test_duration_restored_value_is_clamped(coordinator):
     entity = HolmanWateringDuration(coordinator, _entry(), 1)
     await _add(entity, 9999.0)
 
-    assert coordinator.get_watering_duration(1) == 240
+    assert coordinator.get_watering_duration(1) == 1439
 
 
 @pytest.mark.asyncio
