@@ -297,14 +297,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     coordinator: HolmanWaterCoordinator = hass.data[DOMAIN].get(entry.entry_id)
     if coordinator:
-        # Set shutdown flag so no new operations start
-        coordinator._shutdown = True
-        # Cancel all background tasks (initial diagnostics, etc.)
-        await coordinator._cancel_all_background_tasks()
-        # Stop periodic polling
-        await coordinator.stop_polling()
-        # Cancel watering timers (will detect shutdown)
-        coordinator.cancel_all_watering_timers()
+        # Stop new operations, background tasks, polling and watering timers
+        await coordinator.async_shutdown()
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:

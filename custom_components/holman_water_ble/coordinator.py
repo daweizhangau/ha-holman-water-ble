@@ -192,7 +192,9 @@ class HolmanWaterCoordinator:
 
     def start_polling(self) -> None:
         """Start the periodic health check poll loop."""
-        if self._poll_task is not None:
+        if self._shutdown:
+            return
+        if self._poll_task is not None and not self._poll_task.done():
             return
         self._poll_task = asyncio.create_task(self._poll_loop())
         _LOGGER.debug(
@@ -201,9 +203,20 @@ class HolmanWaterCoordinator:
             self._poll_interval_hours,
         )
 
-    async def stop_polling(self) -> None:
-        """Stop the periodic health check poll loop."""
+    async def async_shutdown(self) -> None:
+        """Stop all activity. Called when the config entry is unloaded."""
         self._shutdown = True
+        await self._cancel_all_background_tasks()
+        await self.stop_polling()
+        self.cancel_all_watering_timers()
+
+    async def stop_polling(self) -> None:
+        """Stop the periodic health check poll loop.
+
+        Note: this must NOT set the shutdown flag. It is also used when the
+        poll interval changes; setting shutdown here previously made every
+        later operation a no-op until Home Assistant was restarted.
+        """
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -217,12 +230,9 @@ class HolmanWaterCoordinator:
         """Restart the poll loop with the current interval."""
         was_running = self._poll_task is not None and not self._poll_task.done()
         if was_running:
-            asyncio.create_task(self._stop_and_start_polling())
-
-    async def _stop_and_start_polling(self) -> None:
-        """Stop and restart the poll loop."""
-        await self.stop_polling()
-        self.start_polling()
+            self._poll_task.cancel()
+            self._poll_task = None
+            self.start_polling()
 
     async def _poll_loop(self) -> None:
         """Periodic health check loop.
