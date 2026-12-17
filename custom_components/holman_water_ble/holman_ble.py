@@ -196,9 +196,7 @@ class HolmanBLE:
 
             # Write our passcode
             _LOGGER.debug("Writing passcode %d", passcode)
-            await self._write_passcode(passcode)
-            _LOGGER.debug("Passcode written to device")
-            return True
+            return await self._write_passcode(passcode)
         except Exception as exc:
             _LOGGER.error("Failed to write passcode: %s", exc)
             return False
