@@ -22,7 +22,6 @@ PROFILE_UUID_SUFFIX = "-0000-1000-8000-00805F9B34FB"
 # Connection defaults
 CONNECTION_TIMEOUT = 20.0  # seconds
 PASSCODE_RESPONSE_TIMEOUT = 15.0  # seconds
-BLE_PAIR_TIMEOUT = 10.0  # seconds, bound on BLE-level pair()
 # Upper bound for one full connect/authenticate/operate/disconnect cycle.
 # Prevents a hung GATT call from holding the coordinator lock forever.
 OPERATION_TIMEOUT = 90.0  # seconds

@@ -7,6 +7,7 @@ import logging
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -81,7 +82,10 @@ class HolmanReadDiagnosticsButton(ButtonEntity):
     async def async_press(self) -> None:
         """Handle the button press."""
         _LOGGER.debug("Reading diagnostics")
-        await self._coordinator.read_diagnostics()
+        if await self._coordinator.read_diagnostics() is None:
+            raise HomeAssistantError(
+                "Could not read diagnostics: device unreachable"
+            )
 
     def _async_update(self) -> None:
         """Callback from coordinator when state might have changed."""
@@ -129,7 +133,11 @@ class HolmanClearPairingButton(ButtonEntity):
     async def async_press(self) -> None:
         """Handle the button press."""
         _LOGGER.warning("Clearing pairing for %s", self._coordinator.mac_address)
-        await self._coordinator.unpair()
+        if not await self._coordinator.unpair():
+            raise HomeAssistantError(
+                "Could not clear pairing: device unreachable. "
+                "The stored passcode was kept."
+            )
 
     def _async_update(self) -> None:
         """Callback from coordinator when state might have changed."""
@@ -177,7 +185,8 @@ class HolmanPairButton(ButtonEntity):
     async def async_press(self) -> None:
         """Handle the button press."""
         _LOGGER.info("Pairing device %s", self._coordinator.mac_address)
-        await self._coordinator.re_pair()
+        if not await self._coordinator.re_pair():
+            raise HomeAssistantError("Could not pair: device unreachable")
 
     def _async_update(self) -> None:
         """Callback from coordinator when state might have changed."""

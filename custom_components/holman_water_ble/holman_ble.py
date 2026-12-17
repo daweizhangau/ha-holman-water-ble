@@ -22,7 +22,6 @@ from .const import (
     CHAR_UUID_PASSCODE,
     CHAR_UUID_TIME,
     CHAR_UUID_WATERING,
-    BLE_PAIR_TIMEOUT,
     CONNECTION_TIMEOUT,
     MAX_ZONES,
     PASSCODE_MAX,
@@ -78,8 +77,11 @@ class HolmanBLE:
     async def connect(self, timeout: float = CONNECTION_TIMEOUT) -> bool:
         """Connect to the device and discover services.
 
-        Attempts BLE-level pairing after connecting, as the device
-        requires this before accepting GATT write commands.
+        Does NOT perform BLE-level pairing/bonding. The official app never
+        bonds; access control is the app-level passcode (C002). Through
+        ESPHome proxies a bonding attempt makes the device drop the link a
+        few seconds after connecting, after which it stops accepting
+        connections until power-cycled.
 
         Args:
             timeout: Connection timeout in seconds.
@@ -102,17 +104,6 @@ class HolmanBLE:
                 **kwargs,
             )
             await self._discover_characteristics()
-
-            # Attempt BLE-level pairing. The device may request a passkey;
-            # bleak handles the pairing dialog automatically on macOS CoreBluetooth.
-            # Bounded by a timeout: on some backends pair() can hang, which
-            # would otherwise block every later operation.
-            try:
-                async with asyncio.timeout(BLE_PAIR_TIMEOUT):
-                    await self._client.pair()
-                _LOGGER.debug("BLE pairing successful")
-            except Exception as exc:
-                _LOGGER.debug("BLE pairing failed/not needed: %s", exc)
 
             if not self.is_connected:
                 raise ConnectionError("Disconnected during connection setup")

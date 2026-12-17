@@ -215,3 +215,18 @@ async def test_success_resets_backoff(cls, coordinator):
     assert coordinator.available is True
     assert coordinator._consecutive_failures == 0
     assert coordinator._next_retry_at == 0.0
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.holman_ble.establish_connection")
+async def test_connect_does_not_attempt_ble_bonding(mock_establish):
+    """Bonding through ESPHome proxies made the device drop the link."""
+    bleak_client = MagicMock()
+    bleak_client.is_connected = True
+    bleak_client.services = []
+    bleak_client.pair = AsyncMock()
+    mock_establish.return_value = bleak_client
+
+    ble = HolmanBLE(MagicMock(address=MAC))
+    assert await ble.connect() is True
+    bleak_client.pair.assert_not_called()
