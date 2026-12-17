@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from .const import (
     DEFAULT_DEVICE_NAME,
@@ -76,26 +78,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             is_ac_device=False,
         )
 
-    # Create a BLEDevice-like object from the MAC address
-    # We need to resolve the BLE device at runtime
-    from bleak import BleakScanner
-
-    ble_device = await BleakScanner.find_device_by_address(
-        mac_address, timeout=10.0
+    # Resolve the device through HA's Bluetooth manager (works with local
+    # adapters and ESPHome/Shelly proxies, and doesn't start a competing
+    # scanner like BleakScanner would).
+    ble_device = bluetooth.async_ble_device_from_address(
+        hass, mac_address, connectable=True
     )
 
     if ble_device is None:
-        _LOGGER.error(
-            "Could not find BLE device %s. "
-            "Make sure it is powered on and in range.",
-            mac_address,
+        # Raising ConfigEntryNotReady makes HA retry setup with backoff.
+        # Returning False (as before) left the entry permanently failed
+        # until a manual reload, e.g. after a reboot with the device asleep.
+        raise ConfigEntryNotReady(
+            f"Could not find BLE device {mac_address}; "
+            "make sure it is powered on and in range"
         )
-        return False
+
+    def _current_ble_device():
+        return bluetooth.async_ble_device_from_address(
+            hass, mac_address, connectable=True
+        )
 
     coordinator = HolmanWaterCoordinator(
         ble_device=ble_device,
         device_config=device_config,
         hass_config_dir=hass.config.path(),
+        ble_device_callback=_current_ble_device,
     )
 
     hass.data.setdefault(DOMAIN, {})

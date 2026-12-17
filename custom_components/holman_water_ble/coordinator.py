@@ -41,6 +41,7 @@ class HolmanWaterCoordinator:
         ble_device: BLEDevice,
         device_config: DeviceConfig,
         hass_config_dir: str,
+        ble_device_callback: Optional[Callable[[], Optional[BLEDevice]]] = None,
     ) -> None:
         """Initialize the coordinator.
 
@@ -48,8 +49,13 @@ class HolmanWaterCoordinator:
             ble_device: The BLE device to manage.
             device_config: Device configuration (model, zones, etc.).
             hass_config_dir: Path to the HA config directory for passcode storage.
+            ble_device_callback: Optional callable returning the freshest
+                BLEDevice for this address (from HA's Bluetooth manager).
+                BLEDevice objects go stale when the adapter/proxy that sees
+                the device changes, so we re-resolve before every connect.
         """
         self._ble_device = ble_device
+        self._ble_device_callback = ble_device_callback
         self._device_config = device_config
         self._passcode_store = PasscodeStore()
         self._passcode_file = os.path.join(hass_config_dir, PASSCODE_FILENAME)
@@ -597,11 +603,34 @@ class HolmanWaterCoordinator:
             _LOGGER.debug("Shutdown in progress, not connecting to %s", self.mac_address)
             return None
 
-        client = HolmanBLE(self._ble_device)
+        # Re-resolve the BLEDevice: the cached one may point at an adapter or
+        # proxy that no longer sees the device.
+        fresh = self._resolve_ble_device()
+        if fresh is not None:
+            self._ble_device = fresh
+
+        client = HolmanBLE(self._ble_device, ble_device_callback=self._ble_device_for_retry)
         if not await client.connect():
-            _LOGGER.error("Failed to connect to %s", self.mac_address)
+            _LOGGER.warning("Failed to connect to %s", self.mac_address)
             return None
         return client
+
+    def _resolve_ble_device(self) -> Optional[BLEDevice]:
+        """Return the freshest BLEDevice from the callback, if any."""
+        if self._ble_device_callback is None:
+            return None
+        try:
+            return self._ble_device_callback()
+        except Exception as exc:
+            _LOGGER.debug("BLE device lookup failed for %s: %s", self.mac_address, exc)
+            return None
+
+    def _ble_device_for_retry(self) -> BLEDevice:
+        """Callback for bleak-retry-connector between connection attempts."""
+        fresh = self._resolve_ble_device()
+        if fresh is not None:
+            self._ble_device = fresh
+        return self._ble_device
 
     def track_background_task(self, task: asyncio.Task) -> None:
         """Track a background task for cancellation on shutdown."""

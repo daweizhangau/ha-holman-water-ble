@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import Optional
+from typing import Callable, Optional
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
@@ -51,13 +51,22 @@ class HolmanBLE:
     after each operation.
     """
 
-    def __init__(self, device: BLEDevice) -> None:
+    def __init__(
+        self,
+        device: BLEDevice,
+        ble_device_callback: Optional[Callable[[], BLEDevice]] = None,
+    ) -> None:
         """Initialize the BLE client.
 
         Args:
             device: The BLE device to communicate with.
+            ble_device_callback: Optional callable returning the freshest
+                BLEDevice for this address. bleak-retry-connector calls it
+                between attempts so retries use an up-to-date device/adapter
+                path instead of a stale one.
         """
         self._device = device
+        self._ble_device_callback = ble_device_callback
         self._client: Optional[BleakClient] = None
         self._characteristics: dict[str, str] = {}  # UUID → handle
 
@@ -82,11 +91,15 @@ class HolmanBLE:
             return True
 
         try:
+            kwargs = {}
+            if self._ble_device_callback is not None:
+                kwargs["ble_device_callback"] = self._ble_device_callback
             self._client = await establish_connection(
                 client_class=BleakClient,
                 device=self._device,
                 name=str(self._device.address),
                 disconnected_callback=self._on_disconnect,
+                **kwargs,
             )
             await self._discover_characteristics()
 
