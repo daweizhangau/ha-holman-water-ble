@@ -58,3 +58,21 @@ async def test_changing_poll_interval_keeps_coordinator_working(cls, coordinator
     assert await coordinator.read_diagnostics() is not None
 
     await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+@patch("custom_components.holman_water_ble.coordinator.HolmanBLE")
+async def test_hung_operation_times_out_and_releases_lock(cls, coordinator):
+    """A GATT call that never returns must not hold the lock forever."""
+
+    async def hang():
+        await asyncio.sleep(3600)
+
+    client = _client(read_device_info=AsyncMock(side_effect=hang))
+    cls.return_value = client
+
+    with patch.object(coord_mod, "OPERATION_TIMEOUT", 0.05):
+        assert await coordinator.read_diagnostics() is None
+
+    assert not coordinator._lock.locked()
+    client.disconnect.assert_awaited()

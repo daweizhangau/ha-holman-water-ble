@@ -22,6 +22,7 @@ from .const import (
     CHAR_UUID_PASSCODE,
     CHAR_UUID_TIME,
     CHAR_UUID_WATERING,
+    BLE_PAIR_TIMEOUT,
     CONNECTION_TIMEOUT,
     MAX_ZONES,
     PASSCODE_MAX,
@@ -91,8 +92,11 @@ class HolmanBLE:
 
             # Attempt BLE-level pairing. The device may request a passkey;
             # bleak handles the pairing dialog automatically on macOS CoreBluetooth.
+            # Bounded by a timeout: on some backends pair() can hang, which
+            # would otherwise block every later operation.
             try:
-                await self._client.pair()
+                async with asyncio.timeout(BLE_PAIR_TIMEOUT):
+                    await self._client.pair()
                 _LOGGER.debug("BLE pairing successful")
             except Exception as exc:
                 _LOGGER.debug("BLE pairing failed/not needed: %s", exc)
@@ -114,7 +118,8 @@ class HolmanBLE:
             return
 
         try:
-            await self._client.disconnect()
+            async with asyncio.timeout(CONNECTION_TIMEOUT):
+                await self._client.disconnect()
         except Exception as exc:
             _LOGGER.debug("Error during disconnect: %s", exc)
         finally:

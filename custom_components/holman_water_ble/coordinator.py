@@ -19,6 +19,7 @@ from .const import (
     DEFAULT_POLL_INTERVAL_HOURS,
     DEFAULT_WATERING_DURATION_MINUTES,
     DOMAIN,
+    OPERATION_TIMEOUT,
     PASSCODE_FILENAME,
     WATERING_COMPLETION_MARGIN_SECONDS,
 )
@@ -281,7 +282,9 @@ class HolmanWaterCoordinator:
 
             try:
                 passcode = HolmanBLE.generate_passcode()
-                if not await client.pair(passcode):
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    paired = await client.pair(passcode)
+                if not paired:
                     _LOGGER.error("Failed to write passcode during pairing")
                     return False
 
@@ -294,6 +297,9 @@ class HolmanWaterCoordinator:
                 )
                 self._notify_state_update()
                 return True
+            except TimeoutError:
+                _LOGGER.warning("Timed out pairing with %s", self.mac_address)
+                return False
             finally:
                 await client.disconnect()
 
@@ -472,7 +478,9 @@ class HolmanWaterCoordinator:
 
             try:
                 passcode = HolmanBLE.generate_passcode()
-                if not await client.pair(passcode):
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    paired = await client.pair(passcode)
+                if not paired:
                     _LOGGER.error("Failed to write passcode during re-pairing")
                     return False
 
@@ -486,12 +494,16 @@ class HolmanWaterCoordinator:
                 )
 
                 # Refresh diagnostics
-                info = await client.read_device_info()
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    info = await client.read_device_info()
                 if info is not None:
                     self._device_info = info
 
                 self._notify_state_update()
                 return True
+            except TimeoutError:
+                _LOGGER.warning("Timed out re-pairing with %s", self.mac_address)
+                return self.has_passcode()
             finally:
                 await client.disconnect()
 
@@ -512,33 +524,55 @@ class HolmanWaterCoordinator:
                 return None
 
             try:
-                # Authenticate if we have a passcode
-                if self.has_passcode():
-                    passcode = self._passcode_store.get(self.mac_address)
-                    if passcode is not None:
-                        if not await client.authenticate(passcode):
-                            _LOGGER.error(
-                                "Authentication failed for %s",
-                                self.mac_address,
-                            )
-                            return None
-
-                # Clear schedules and set time (best-effort, skip for watering)
-                if not skip_housekeeping:
-                    try:
-                        await client.clear_schedules(self._device_config.total_zones)
-                    except Exception:
-                        _LOGGER.debug("Failed to clear schedules (non-fatal)")
-
-                    try:
-                        await client.set_current_time()
-                    except Exception:
-                        _LOGGER.debug("Failed to set time (non-fatal)")
-
-                # Execute the actual operation
-                return await operation(client)
+                # Bound the whole cycle: a GATT call that never returns would
+                # otherwise hold the lock forever and block every later
+                # operation (including the health check that should recover).
+                async with asyncio.timeout(OPERATION_TIMEOUT):
+                    return await self._authenticated_operation(
+                        client, operation, skip_housekeeping
+                    )
+            except TimeoutError:
+                _LOGGER.warning(
+                    "Operation on %s timed out after %ss",
+                    self.mac_address,
+                    OPERATION_TIMEOUT,
+                )
+                return None
+            except Exception:
+                _LOGGER.exception("Operation on %s failed", self.mac_address)
+                return None
             finally:
                 await client.disconnect()
+
+    async def _authenticated_operation(
+        self, client: HolmanBLE, operation: Callable, skip_housekeeping: bool
+    ) -> Any:
+        """Authenticate, run housekeeping, then run the operation."""
+        # Authenticate if we have a passcode
+        if self.has_passcode():
+            passcode = self._passcode_store.get(self.mac_address)
+            if passcode is not None:
+                if not await client.authenticate(passcode):
+                    _LOGGER.error(
+                        "Authentication failed for %s",
+                        self.mac_address,
+                    )
+                    return None
+
+        # Clear schedules and set time (best-effort, skip for watering)
+        if not skip_housekeeping:
+            try:
+                await client.clear_schedules(self._device_config.total_zones)
+            except Exception:
+                _LOGGER.debug("Failed to clear schedules (non-fatal)")
+
+            try:
+                await client.set_current_time()
+            except Exception:
+                _LOGGER.debug("Failed to set time (non-fatal)")
+
+        # Execute the actual operation
+        return await operation(client)
 
     async def _create_client(self) -> Optional[HolmanBLE]:
         """Create and connect a BLE client.
